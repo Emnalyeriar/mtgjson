@@ -28,6 +28,11 @@ from mtgjson5.utils import LOGGER, get_expanded_set_codes
 
 _DNS_NAMESPACE = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 
+# Cardmarket expansions that sell The List's reprints without a usable
+# number: Mystery Booster (2874) and Mystery Booster 2: Reprints from
+# Across Magic's History (5911)
+_PLST_NAME_ONLY_MCM_EXPANSION_IDS = [2874, 5911]
+
 
 @dataclass
 class PipelineContext:
@@ -50,6 +55,7 @@ class PipelineContext:
 
     identifiers_lf: pl.LazyFrame | None = None
     tcg_alt_foil_lf: pl.LazyFrame | None = None
+    plst_mcm_lf: pl.LazyFrame | None = None
     oracle_data_lf: pl.LazyFrame | None = None
     set_number_lf: pl.LazyFrame | None = None
     name_lf: pl.LazyFrame | None = None
@@ -81,6 +87,7 @@ class PipelineContext:
 
         self.identifiers_lf = None
         self.tcg_alt_foil_lf = None
+        self.plst_mcm_lf = None
         self.oracle_data_lf = None
         self.set_number_lf = None
         self.name_lf = None
@@ -592,6 +599,7 @@ class PipelineContext:
         self._load_face_flavor_names()
         self._build_mcm_set_map()
         self._build_mcm_lookup()
+        self._build_plst_mcm_lookup()
         self._build_tcg_alt_foil_lookup()
         prof.checkpoint("lookup_remaining")
 
@@ -1326,6 +1334,72 @@ class PipelineContext:
                 self.mcm_set_map[new_name.lower()] = raw_map.pop(old_key)
 
         self.mcm_set_map.update(raw_map)
+
+    def _build_plst_mcm_lookup(self) -> None:
+        """
+        Build scryfallId -> Cardmarket IDs for The List printings Scryfall leaves unlinked.
+
+        PLST numbers carry the source set ("MH2-259") while Cardmarket's The List
+        numbers the same product "259", and Cardmarket sells many more List
+        reprints unnumbered in the Mystery Booster expansions. Only products no
+        card uses are considered, and only one-to-one matches are kept:
+        1. The List: name + number after the dash
+        2. Mystery Booster expansions: name only
+        """
+        products = self._mcm_price_lookup_enriched
+        cards_raw = self.cards_lf
+        if products is None or cards_raw is None:
+            LOGGER.info("plst_mcm: Missing MCM or cards data, skipping")
+            return
+
+        used_ids = cards_raw.select(pl.col("cardmarketId").cast(pl.String).alias("mcmId")).drop_nulls().unique()
+        products_df = products.join(used_ids, on="mcmId", how="anti").collect()
+
+        plst = (
+            cards_raw.filter(pl.col("set") == "plst")
+            .select(["id", "name", "collectorNumber", "cardmarketId"])
+            .collect()
+            .with_columns(
+                pl.col("name").str.to_lowercase().alias("nameLower"),
+                pl.col("collectorNumber").str.split("-").list.last().str.strip_chars_start("0").alias("number"),
+            )
+            .with_columns(
+                pl.col("collectorNumber").n_unique().over(["nameLower", "number"]).alias("_numberPrintings"),
+                pl.col("collectorNumber").n_unique().over("nameLower").alias("_namePrintings"),
+            )
+            .filter(pl.col("cardmarketId").is_null())
+        )
+
+        def one_product_per(keys: list[str], candidates: pl.DataFrame) -> pl.DataFrame:
+            return (
+                candidates.group_by(keys)
+                .agg(pl.len().alias("_products"), pl.col("mcmId").first(), pl.col("mcmMetaId").first())
+                .filter(pl.col("_products") == 1)
+                .drop("_products")
+            )
+
+        by_number = plst.filter(pl.col("_numberPrintings") == 1).join(
+            one_product_per(
+                ["nameLower", "number"],
+                products_df.filter((pl.col("setCode") == "PLST") & (pl.col("number") != "")),
+            ),
+            on=["nameLower", "number"],
+        )
+        by_name = plst.filter(pl.col("_namePrintings") == 1).join(
+            one_product_per(
+                ["nameLower"],
+                products_df.filter(pl.col("expansionId").is_in(_PLST_NAME_ONLY_MCM_EXPANSION_IDS)),
+            ),
+            on="nameLower",
+        )
+        result = (
+            pl.concat([by_number, by_name], how="diagonal")
+            .unique(subset=["id"], keep="first", maintain_order=True)
+            .select([pl.col("id").alias("scryfallId"), "mcmId", "mcmMetaId"])
+        )
+
+        self.plst_mcm_lf = result.lazy()
+        LOGGER.info(f"plst_mcm_lf: {result.height:,} rows")
 
     def _build_tcg_alt_foil_lookup(self) -> None:
         """

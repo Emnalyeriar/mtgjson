@@ -58,3 +58,27 @@ def test_cardmarket_lookup_fills_missing_scryfall_id():
 
     assert result["mcmId"].to_list() == ["123456"]
     assert result["mcmMetaId"].to_list() == ["654321"]
+
+
+def test_plst_lookup_fills_card_left_unlinked():
+    cards = pl.LazyFrame(
+        {
+            "scryfallId": ["linked", "unlinked"],
+            "name": ["Urza's Saga", "The Birth of Meletis"],
+            "setCode": ["PLST", "PLST"],
+            "number": ["MH2-259", "THB-5"],
+            "cardmarketId": [685626, None],
+        }
+    )
+    ctx = PipelineContext(_test_data={"_mcm_lookup_lf": _mcm_lookup()})
+    ctx.plst_mcm_lf = pl.LazyFrame(
+        {
+            "scryfallId": ["linked", "unlinked"],
+            "mcmId": ["111111", "793106"],
+            "mcmMetaId": ["1", "2"],
+        }
+    )
+
+    result = join_cardmarket_ids(cards, ctx).collect().sort("scryfallId")
+
+    assert result["mcmId"].to_list() == ["685626", "793106"]

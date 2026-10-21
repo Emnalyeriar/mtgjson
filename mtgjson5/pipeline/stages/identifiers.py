@@ -98,6 +98,17 @@ def join_cardmarket_ids(
     )
     lf = lf.drop(["_join_name", "_join_number", "_mcmId2", "_mcmMetaId2"])
 
+    # Third pass: The List printings neither Scryfall nor the joins above link
+    if ctx.plst_mcm_lf is not None:
+        lf = (
+            lf.join(ctx.plst_mcm_lf, on="scryfallId", how="left", suffix="_plst")
+            .with_columns(
+                pl.coalesce("mcmId", "mcmId_plst").alias("mcmId"),
+                pl.coalesce("mcmMetaId", "mcmMetaId_plst").alias("mcmMetaId"),
+            )
+            .drop(["mcmId_plst", "mcmMetaId_plst"])
+        )
+
     return lf
 
 
